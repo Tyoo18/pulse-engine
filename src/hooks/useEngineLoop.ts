@@ -18,6 +18,7 @@ export interface DiscreteEngineUI {
   audioReady: boolean;
   isMuted: boolean;
   autoBlip: boolean;
+  quickshifter: boolean;
 }
 
 const THROTTLE_RISE_RATE = 5.5;
@@ -59,6 +60,7 @@ export function useEngineLoop(initialPresetId: string = DEFAULT_PRESET_ID) {
     audioReady: false,
     isMuted: false,
     autoBlip: true,
+    quickshifter: false,
   });
 
   const physicsRef = useRef<EnginePhysics | null>(null);
@@ -73,6 +75,7 @@ export function useEngineLoop(initialPresetId: string = DEFAULT_PRESET_ID) {
   const presetRef = useRef(preset);
   const tuningRef = useRef(tuning);
   const autoBlipRef = useRef(ui.autoBlip);
+  const quickshifterRef = useRef(ui.quickshifter);
   const mutedRef = useRef(ui.isMuted);
 
   const keysRef = useRef({
@@ -100,6 +103,11 @@ export function useEngineLoop(initialPresetId: string = DEFAULT_PRESET_ID) {
   useEffect(() => {
     autoBlipRef.current = ui.autoBlip;
   }, [ui.autoBlip]);
+
+  useEffect(() => {
+    quickshifterRef.current = ui.quickshifter;
+    physicsRef.current?.setQuickshifter(ui.quickshifter);
+  }, [ui.quickshifter]);
 
   useEffect(() => {
     mutedRef.current = ui.isMuted;
@@ -215,6 +223,10 @@ export function useEngineLoop(initialPresetId: string = DEFAULT_PRESET_ID) {
     setUi((prev) => ({ ...prev, autoBlip: !prev.autoBlip }));
   }, []);
 
+  const toggleQuickshifter = useCallback(() => {
+    setUi((prev) => ({ ...prev, quickshifter: !prev.quickshifter }));
+  }, []);
+
   const resetEngine = useCallback(() => {
     manualInputRef.current.throttle = 0;
     manualInputRef.current.clutch = 0;
@@ -231,6 +243,7 @@ export function useEngineLoop(initialPresetId: string = DEFAULT_PRESET_ID) {
   // Main physics + audio loop (created inside effect for clean React StrictMode teardown)
   useEffect(() => {
     const physics = new EnginePhysics(presetRef.current);
+    physics.setQuickshifter(quickshifterRef.current);
     const audio = new PulseAudioEngine(physics, tuningRef.current);
     audio.setMuted(mutedRef.current);
 
@@ -386,6 +399,7 @@ export function useEngineLoop(initialPresetId: string = DEFAULT_PRESET_ID) {
     setBrakeInput,
     toggleMute,
     toggleAutoBlip,
+    toggleQuickshifter,
     resetEngine,
   };
 }

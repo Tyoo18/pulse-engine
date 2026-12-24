@@ -20,6 +20,7 @@ export interface EngineSnapshot {
   limiterActive: boolean;
   overrunActive: boolean;
   blipActive: boolean;
+  quickshiftActive: boolean;
 }
 
 const BITE_START = 0.25;
@@ -59,6 +60,7 @@ function computeClutchEngagement(clutchInput: number): number {
 export class EnginePhysics {
   preset: EnginePreset;
   limiterType: LimiterType;
+  quickshifter = false;
 
   state: EngineState = "off";
   rpm = 0;
@@ -78,6 +80,7 @@ export class EnginePhysics {
 
   private starterElapsed = 0;
   private limiterCutTimer = 0;
+  private quickshiftCutTimer = 0;
   private blipTimer = 0;
   private idleNoisePhase = 0;
   private recentThrottlePeak = 0;
@@ -110,6 +113,10 @@ export class EnginePhysics {
     this.limiterType = type;
   }
 
+  setQuickshifter(enabled: boolean): void {
+    this.quickshifter = enabled;
+  }
+
   setThrottle(value: number): void {
     this.throttle = clamp(value, 0, 1);
   }
@@ -129,6 +136,7 @@ export class EnginePhysics {
       this.state = "off";
       this.starterElapsed = 0;
       this.limiterCutTimer = 0;
+      this.quickshiftCutTimer = 0;
       this.ignitionCut = false;
       this.limiterActive = false;
     }
@@ -139,6 +147,7 @@ export class EnginePhysics {
     this.state = "starting";
     this.starterElapsed = 0;
     this.limiterCutTimer = 0;
+    this.quickshiftCutTimer = 0;
     this.ignitionCut = false;
     this.limiterActive = false;
   }
@@ -151,7 +160,20 @@ export class EnginePhysics {
   shiftUp(): void {
     const maxGear = this.preset.gearRatios.length - 1;
     if (this.gear >= maxGear) return;
+    const prevGear = this.gear;
     this.gear += 1;
+
+    // Trigger clutchless upshift ignition cut only between forward gears under throttle
+    if (
+      this.quickshifter &&
+      this.state === "running" &&
+      prevGear >= 1 &&
+      this.clutch < 0.25 &&
+      this.effectiveThrottle > 0.12
+    ) {
+      this.quickshiftCutTimer = this.preset.quickshiftCutMs / 1000;
+    }
+
     this.onShiftCallback?.("up", this.gear);
   }
 
@@ -177,6 +199,7 @@ export class EnginePhysics {
     this.overrunActive = false;
     this.starterElapsed = 0;
     this.limiterCutTimer = 0;
+    this.quickshiftCutTimer = 0;
     this.blipTimer = 0;
     this.recentThrottlePeak = 0;
     this.overrunTimer = 0;
@@ -205,6 +228,7 @@ export class EnginePhysics {
       limiterActive: this.limiterActive,
       overrunActive: this.overrunActive,
       blipActive: this.blipTimer > 0,
+      quickshiftActive: this.quickshiftCutTimer > 0,
     };
   }
 
@@ -286,6 +310,12 @@ export class EnginePhysics {
         }
       }
     } else if (this.state === "running") {
+      // Handle clutchless upshift quickshifter ignition cut
+      if (this.quickshiftCutTimer > 0) {
+        this.quickshiftCutTimer = Math.max(0, this.quickshiftCutTimer - dt);
+        this.ignitionCut = true;
+      }
+
       // Handle rev limiter ignition cut
       if (this.limiterCutTimer > 0) {
         this.limiterCutTimer = Math.max(0, this.limiterCutTimer - dt);

@@ -6,6 +6,9 @@ const MAX_HEADER_DELAY_SEC = 0.025;
 const NOISE_BUFFER_SEC = 2.0;
 const WAVE_SHAPER_SAMPLES = 1024;
 const IDLE_LOPE_RPM_BAND = 450;
+const COMB_MAX_DELAY_SEC = 0.03;
+const COMB_MIN_DELAY_SEC = 0.004;
+const COMB_MAX_EFFECTIVE_SEC = 0.014;
 
 function clamp(value: number, min: number, max: number): number {
   if (value < min) return min;
@@ -72,6 +75,16 @@ export class PulseAudioEngine {
   private exhaustShaper: WaveShaperNode | null = null;
   private exhaustPostFilter: BiquadFilterNode | null = null;
 
+  private masterLimiter: DynamicsCompressorNode | null = null;
+  private exhaustBassShelf: BiquadFilterNode | null = null;
+  private combDelay: DelayNode | null = null;
+  private combFeedback: GainNode | null = null;
+  private combWetGain: GainNode | null = null;
+
+  private whineOsc: OscillatorNode | null = null;
+  private whineFilter: BiquadFilterNode | null = null;
+  private whineGain: GainNode | null = null;
+
   private intakeSource: AudioBufferSourceNode | null = null;
   private intakeFilter: BiquadFilterNode | null = null;
   private intakeGain: GainNode | null = null;
@@ -90,6 +103,7 @@ export class PulseAudioEngine {
   private cylinderTrim: number[] = [0.97, 1.03, 0.99, 1.02];
   private cylinderPitchTrim: number[] = [0.985, 1.015, 0.992, 1.008];
   private overrunCooldown = 0;
+  private wasQuickshifting = false;
   private lastUpdateCtxTime = 0;
   private disposed = false;
 
@@ -243,6 +257,33 @@ export class PulseAudioEngine {
       this.exhaustPostFilter.frequency.setTargetAtTime(postFreq, now, 0.035);
     }
 
+    if (this.exhaustBassShelf) {
+      const bassDb = -5 + clamp(this.tuning.exhaustBass, 0, 1) * 14;
+      this.exhaustBassShelf.gain.setTargetAtTime(bassDb, now, 0.035);
+    }
+
+    if (this.combDelay && this.combFeedback && this.combWetGain) {
+      const delayTarget = clamp(
+        0.0125 - tone * 0.0072 - rpmNorm * 0.0014,
+        COMB_MIN_DELAY_SEC,
+        COMB_MAX_EFFECTIVE_SEC,
+      );
+      this.combDelay.delayTime.setTargetAtTime(delayTarget, now, 0.06);
+      const fbTarget =
+        0.22 + (1 - tone) * 0.14 + this.tuning.exhaustRoughness * 0.08;
+      this.combFeedback.gain.setTargetAtTime(
+        clamp(fbTarget, 0.15, 0.46),
+        now,
+        0.05,
+      );
+      const wetTarget = 0.14 + (1 - tone) * 0.08 + snapshot.load * 0.06;
+      this.combWetGain.gain.setTargetAtTime(
+        clamp(wetTarget, 0.08, 0.28),
+        now,
+        0.05,
+      );
+    }
+
     // Airbox intake roar scales mainly with throttle opening and RPM
     if (this.intakeFilter && this.intakeGain) {
       const intakeFreq = clamp(
@@ -285,8 +326,42 @@ export class PulseAudioEngine {
       this.starterGain.gain.setTargetAtTime(isStarting ? 0.065 : 0, now, 0.02);
     }
 
+    // Transmission whine scales with wheel speed when moving in gear
+    if (this.whineOsc && this.whineFilter && this.whineGain) {
+      const speed = snapshot.speedKmh;
+      const engaged =
+        snapshot.gear > 0 && snapshot.clutchEngagement > 0.15 && speed > 2;
+      const gearRatio = this.physics.preset.gearRatios[snapshot.gear] ?? 0;
+      const whineFreq = clamp(240 + speed * 6.8 + gearRatio * 36, 220, 2200);
+      this.whineOsc.frequency.setTargetAtTime(whineFreq, now, 0.04);
+      this.whineFilter.frequency.setTargetAtTime(whineFreq * 1.05, now, 0.04);
+      const speedScale = clamp((speed - 2) / 95, 0, 1);
+      const whineTarget = engaged
+        ? speedScale *
+          (0.008 + snapshot.load * 0.018) *
+          (0.45 + 0.55 * snapshot.clutchEngagement)
+        : 0;
+      this.whineGain.gain.setTargetAtTime(whineTarget, now, 0.04);
+    }
+
+    // Brief exhaust pop right as spark returns from a quickshift cut
+    if (
+      this.wasQuickshifting &&
+      !snapshot.quickshiftActive &&
+      isRunning &&
+      !this.muted
+    ) {
+      this.triggerOverrunPop(now, Math.max(rpmNorm, 0.55));
+    }
+    this.wasQuickshifting = snapshot.quickshiftActive;
+
     // Randomized exhaust overrun pops after sharp throttle closure
-    if (snapshot.overrunActive && !snapshot.ignitionCut && !this.muted) {
+    if (
+      this.tuning.decelPop &&
+      snapshot.overrunActive &&
+      !snapshot.ignitionCut &&
+      !this.muted
+    ) {
       this.overrunCooldown -= dt;
       if (this.overrunCooldown <= 0) {
         this.triggerOverrunPop(now, rpmNorm);
@@ -308,6 +383,7 @@ export class PulseAudioEngine {
       this.intakeSource?.stop();
       this.mechanicalSource?.stop();
       this.starterOsc?.stop();
+      this.whineOsc?.stop();
     } catch {
       // Ignore already-stopped nodes during teardown
     }
@@ -324,6 +400,14 @@ export class PulseAudioEngine {
     this.exhaustBodyPeak = null;
     this.exhaustShaper = null;
     this.exhaustPostFilter = null;
+    this.masterLimiter = null;
+    this.exhaustBassShelf = null;
+    this.combDelay = null;
+    this.combFeedback = null;
+    this.combWetGain = null;
+    this.whineOsc = null;
+    this.whineFilter = null;
+    this.whineGain = null;
     this.intakeSource = null;
     this.intakeFilter = null;
     this.intakeGain = null;
@@ -366,6 +450,7 @@ export class PulseAudioEngine {
 
     this.masterGain = masterGain;
     this.analyser = analyser;
+    this.masterLimiter = masterLimiter;
 
     // Exhaust chain
     const exhaustLowpass = ctx.createBiquadFilter();
@@ -391,16 +476,45 @@ export class PulseAudioEngine {
     const exhaustGain = ctx.createGain();
     exhaustGain.gain.value = 0.88;
 
-    exhaustLowpass.connect(exhaustBodyPeak);
+    const exhaustBassShelf = ctx.createBiquadFilter();
+    exhaustBassShelf.type = "lowshelf";
+    exhaustBassShelf.frequency.value = 110;
+    exhaustBassShelf.gain.value =
+      -5 + clamp(this.tuning.exhaustBass, 0, 1) * 14;
+
+    exhaustLowpass.connect(exhaustBassShelf);
+    exhaustBassShelf.connect(exhaustBodyPeak);
     exhaustBodyPeak.connect(exhaustShaper);
     exhaustShaper.connect(exhaustPostFilter);
     exhaustPostFilter.connect(exhaustGain);
     exhaustGain.connect(masterLimiter);
 
+    // Subtle damped comb resonator for tubular exhaust pipe character
+    const combDelay = ctx.createDelay(COMB_MAX_DELAY_SEC);
+    combDelay.delayTime.value = 0.008;
+    const combDampFilter = ctx.createBiquadFilter();
+    combDampFilter.type = "lowpass";
+    combDampFilter.frequency.value = 2400;
+    const combFeedback = ctx.createGain();
+    combFeedback.gain.value = 0.28;
+    const combWetGain = ctx.createGain();
+    combWetGain.gain.value = 0.18;
+
+    exhaustPostFilter.connect(combDelay);
+    combDelay.connect(combDampFilter);
+    combDampFilter.connect(combFeedback);
+    combFeedback.connect(combDelay);
+    combDampFilter.connect(combWetGain);
+    combWetGain.connect(exhaustGain);
+
     this.exhaustLowpass = exhaustLowpass;
+    this.exhaustBassShelf = exhaustBassShelf;
     this.exhaustBodyPeak = exhaustBodyPeak;
     this.exhaustShaper = exhaustShaper;
     this.exhaustPostFilter = exhaustPostFilter;
+    this.combDelay = combDelay;
+    this.combFeedback = combFeedback;
+    this.combWetGain = combWetGain;
 
     // Separate bank gains + unequal header delay nodes
     const leftBankGain = ctx.createGain();
@@ -482,6 +596,23 @@ export class PulseAudioEngine {
     this.starterFilter = starterFilter;
     this.starterGain = starterGain;
 
+    // Subtle straight-cut transmission gear whine
+    const whineOsc = ctx.createOscillator();
+    whineOsc.type = "triangle";
+    whineOsc.frequency.value = 320;
+    const whineFilter = ctx.createBiquadFilter();
+    whineFilter.type = "bandpass";
+    whineFilter.Q.value = 2.8;
+    whineFilter.frequency.value = 340;
+    const whineGain = ctx.createGain();
+    whineGain.gain.value = 0;
+    whineOsc.connect(whineFilter).connect(whineGain).connect(masterLimiter);
+    whineOsc.start();
+
+    this.whineOsc = whineOsc;
+    this.whineFilter = whineFilter;
+    this.whineGain = whineGain;
+
     this.scheduler = new FiringScheduler(ctx, this.physics, (event) =>
       this.triggerCombustion(event),
     );
@@ -496,6 +627,10 @@ export class PulseAudioEngine {
       this.exhaustShaper.curve = buildExhaustShaperCurve(
         this.tuning.exhaustRoughness,
       );
+    }
+    if (this.exhaustBassShelf) {
+      const bassDb = -5 + clamp(this.tuning.exhaustBass, 0, 1) * 14;
+      this.exhaustBassShelf.gain.setTargetAtTime(bassDb, now, 0.03);
     }
     if (this.rightDelay && this.centerDelay) {
       const delaySec = clamp(
@@ -551,7 +686,7 @@ export class PulseAudioEngine {
     );
 
     // Keep stroke decay tighter at high RPM so pulses stay articulate
-    const strokeDuration = clamp(0.115 - rpmNorm * 0.072, 0.026, 0.13);
+    const strokeDuration = clamp(0.115 - rpmNorm * 0.082, 0.02, 0.13);
 
     // Low-end exhaust pressure pulse
     const bodyOsc = ctx.createOscillator();
@@ -559,8 +694,8 @@ export class PulseAudioEngine {
     bodyOsc.type = tone > 0.55 ? "sawtooth" : "triangle";
 
     const baseStartFreq =
-      (82 + tone * 58 + rpmNorm * 72 + event.throttle * 26) * cylPitchTrim;
-    const endFreq = clamp(baseStartFreq * 0.44, 34, 145);
+      (74 + tone * 88 + rpmNorm * 92 + event.throttle * 26) * cylPitchTrim;
+    const endFreq = clamp(baseStartFreq * 0.44, 34, 190);
 
     bodyOsc.frequency.setValueAtTime(baseStartFreq, t);
     bodyOsc.frequency.exponentialRampToValueAtTime(endFreq, t + strokeDuration);
@@ -592,7 +727,7 @@ export class PulseAudioEngine {
       t,
     );
 
-    const barkDur = clamp(strokeDuration * 0.78, 0.022, 0.1);
+    const barkDur = clamp(strokeDuration * 0.72, 0.016, 0.1);
     const barkEnv = ctx.createGain();
     barkEnv.gain.setValueAtTime(0.0001, t);
     barkEnv.gain.linearRampToValueAtTime(
@@ -604,6 +739,40 @@ export class PulseAudioEngine {
     barkSrc.connect(barkFilter).connect(barkEnv).connect(targetBank);
     const offset = Math.random() * (NOISE_BUFFER_SEC - barkDur - 0.05);
     barkSrc.start(t, offset, barkDur + 0.01);
+
+    // Subtle valvetrain / timing chain tick only at low RPM to avoid high-RPM node pressure
+    if (
+      !event.isCranking &&
+      event.rpm < preset.idleRpm * 2.1 &&
+      event.load < 0.45 &&
+      this.masterLimiter
+    ) {
+      const tickDur = 0.008;
+      const tickSrc = ctx.createBufferSource();
+      tickSrc.buffer = this.noiseBuffer;
+
+      const tickFilter = ctx.createBiquadFilter();
+      tickFilter.type = "bandpass";
+      tickFilter.frequency.setValueAtTime(3400 + Math.random() * 900, t);
+      tickFilter.Q.value = 4.2;
+
+      const idleFade = clamp(
+        1 - (event.rpm - preset.idleRpm) / (preset.idleRpm * 1.1),
+        0.15,
+        1,
+      );
+      const tickGain = ctx.createGain();
+      tickGain.gain.setValueAtTime(0.0001, t);
+      tickGain.gain.linearRampToValueAtTime(
+        0.05 * idleFade * cylCountScale,
+        t + 0.001,
+      );
+      tickGain.gain.exponentialRampToValueAtTime(0.0001, t + tickDur);
+
+      tickSrc.connect(tickFilter).connect(tickGain).connect(this.masterLimiter);
+      const tickOffset = Math.random() * (NOISE_BUFFER_SEC - 0.05);
+      tickSrc.start(t, tickOffset, tickDur + 0.004);
+    }
   }
 
   private triggerOverrunPop(time: number, rpmNorm: number): void {

@@ -9,6 +9,7 @@ interface TuningPanelProps {
 interface SliderSpec {
   key:
     | "exhaustTone"
+    | "exhaustBass"
     | "exhaustRoughness"
     | "idleLope"
     | "headerDelayMs"
@@ -32,6 +33,16 @@ const SLIDERS: SliderSpec[] = [
     step: 0.01,
     lowHint: "Panjang / dalam",
     highHint: "Pendek / tajam",
+    format: (v) => `${Math.round(v * 100)}%`,
+  },
+  {
+    key: "exhaustBass",
+    label: "Bass Knalpot",
+    min: 0,
+    max: 1,
+    step: 0.01,
+    lowHint: "Tipis",
+    highHint: "Tebal / dalam",
     format: (v) => `${Math.round(v * 100)}%`,
   },
   {
@@ -141,6 +152,37 @@ export function TuningPanel({ tuning, onChange, onReset }: TuningPanelProps) {
             </div>
           );
         })}
+
+        <div className="tuning-item limiter-item">
+          <div className="tuning-row-head">
+            <span className="tuning-label">Decel Pop / Backfire</span>
+            <span className="tuning-value">
+              {tuning.decelPop ? "Aktif" : "Mati"}
+            </span>
+          </div>
+          <div
+            className="segmented-control"
+            role="group"
+            aria-label="Decel pop knalpot"
+          >
+            <button
+              type="button"
+              className={`segment-btn${tuning.decelPop ? " is-active" : ""}`}
+              aria-pressed={tuning.decelPop}
+              onClick={() => onChange({ decelPop: true })}
+            >
+              Aktif
+            </button>
+            <button
+              type="button"
+              className={`segment-btn${!tuning.decelPop ? " is-active" : ""}`}
+              aria-pressed={!tuning.decelPop}
+              onClick={() => onChange({ decelPop: false })}
+            >
+              Mati
+            </button>
+          </div>
+        </div>
 
         <div className="tuning-item limiter-item">
           <div className="tuning-row-head">

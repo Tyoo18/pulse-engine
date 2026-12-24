@@ -14,7 +14,8 @@ export interface CombustionEvent {
 
 const LOOKAHEAD_INTERVAL_MS = 20;
 const SCHEDULE_AHEAD_SEC = 0.07;
-const MAX_EVENTS_PER_TICK = 32;
+const MAX_EVENTS_PER_TICK = 48;
+const TIMING_JITTER_RATIO = 0.015;
 
 export class FiringScheduler {
   private ctx: AudioContext;
@@ -103,9 +104,20 @@ export class FiringScheduler {
       const bank = this.preset.cylinderBanks[cylIdx] ?? "center";
       const angle = this.preset.cylinderAngles[cylIdx] ?? this.crankAngleDeg;
 
+      const degPerSec = rpm * 6;
+      const intervalSec = intervalDeg / degPerSec;
+
       if (!this.physics.ignitionCut) {
+        const rpmScale = Math.min(rpm / this.preset.redlineRpm, 1);
+        const jitterSec =
+          intervalSec *
+          (Math.random() * 2 - 1) *
+          TIMING_JITTER_RATIO *
+          (1 - rpmScale * 0.45);
+        const eventTime = Math.max(now, this.nextFireTime + jitterSec);
+
         this.onCombustion({
-          time: this.nextFireTime,
+          time: eventTime,
           cylinderIndex: cylIdx,
           crankAngle: angle,
           bank,
@@ -120,9 +132,7 @@ export class FiringScheduler {
       this.lastScheduledAngle = angle;
       this.lastScheduledRpm = rpm;
 
-      const degPerSec = rpm * 6;
-      const intervalSec = intervalDeg / degPerSec;
-      this.nextFireTime += Math.max(intervalSec, 0.002);
+      this.nextFireTime += Math.max(intervalSec, 0.0012);
 
       this.crankAngleDeg = (this.crankAngleDeg + intervalDeg) % 720;
       this.cylinderIndex = (cylIdx + 1) % intervals.length;

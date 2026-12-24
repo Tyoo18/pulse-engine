@@ -194,7 +194,9 @@ export function Tachometer({
       }
 
       let flag = "";
-      if (snap.ignitionCut) {
+      if (snap.quickshiftActive) {
+        flag = "QS Cut";
+      } else if (snap.ignitionCut) {
         flag = "Cut";
       } else if (snap.limiterActive) {
         flag = "Limiter";

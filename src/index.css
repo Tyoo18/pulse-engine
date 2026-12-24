@@ -224,10 +224,71 @@ kbd {
   color: var(--text-muted);
 }
 
+.head-actions {
+  display: flex;
+  flex-wrap: wrap;
+  justify-content: flex-end;
+  gap: 6px;
+}
+
+/* Preset section + cylinder tabs */
+.preset-section {
+  display: flex;
+  flex-direction: column;
+  gap: 8px;
+}
+
+.cyl-tabs {
+  display: flex;
+  flex-wrap: wrap;
+  gap: 6px;
+}
+
+.cyl-tab {
+  display: inline-flex;
+  align-items: center;
+  gap: 6px;
+  height: 30px;
+  padding: 0 11px;
+  border: 1px solid var(--border);
+  border-radius: 5px;
+  background-color: var(--surface-recessed);
+  color: var(--text-secondary);
+  font-size: 12px;
+  font-weight: 600;
+  cursor: pointer;
+  transition:
+    border-color 120ms ease,
+    background-color 120ms ease,
+    color 120ms ease;
+}
+
+.cyl-tab:hover {
+  border-color: #bfb7aa;
+  color: var(--text);
+}
+
+.cyl-tab:focus-visible {
+  outline: 2px solid var(--accent);
+  outline-offset: 2px;
+}
+
+.cyl-tab.is-active {
+  border-color: var(--ink);
+  background-color: var(--ink);
+  color: var(--surface);
+}
+
+.cyl-count {
+  font-family: var(--font-mono);
+  font-size: 11px;
+  opacity: 0.72;
+}
+
 /* Preset Bar */
 .preset-bar {
   display: grid;
-  grid-template-columns: repeat(4, minmax(0, 1fr));
+  grid-template-columns: repeat(auto-fill, minmax(190px, 1fr));
   gap: 8px;
 }
 
@@ -845,10 +906,6 @@ kbd {
 
 /* Responsive */
 @media (max-width: 960px) {
-  .preset-bar {
-    grid-template-columns: repeat(2, minmax(0, 1fr));
-  }
-
   .instruments-grid,
   .controls-grid {
     grid-template-columns: 1fr;
@@ -858,10 +915,6 @@ kbd {
 @media (max-width: 560px) {
   .app-shell {
     padding: 14px 12px 28px;
-  }
-
-  .preset-bar {
-    grid-template-columns: 1fr;
   }
 
   .gear-control-group {

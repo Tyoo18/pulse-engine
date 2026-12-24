@@ -27,6 +27,7 @@ export function App() {
     setBrakeInput,
     toggleMute,
     toggleAutoBlip,
+    toggleQuickshifter,
     resetEngine,
   } = useEngineLoop();
 
@@ -208,6 +209,7 @@ export function App() {
             gear={ui.gear}
             maxGear={preset.gearRatios.length - 1}
             autoBlip={ui.autoBlip}
+            quickshifter={ui.quickshifter}
             onThrottleChange={setThrottleInput}
             onClutchChange={setClutchInput}
             onBrakeChange={setBrakeInput}
@@ -215,6 +217,7 @@ export function App() {
             onShiftUp={shiftUp}
             onShiftDown={shiftDown}
             onToggleAutoBlip={toggleAutoBlip}
+            onToggleQuickshifter={toggleQuickshifter}
           />
           <TuningPanel
             tuning={tuning}

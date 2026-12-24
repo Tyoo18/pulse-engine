@@ -9,6 +9,7 @@ interface PedalsProps {
   gear: number;
   maxGear: number;
   autoBlip: boolean;
+  quickshifter: boolean;
   onThrottleChange: (value: number) => void;
   onClutchChange: (value: number) => void;
   onBrakeChange: (value: number) => void;
@@ -16,6 +17,7 @@ interface PedalsProps {
   onShiftUp: () => void;
   onShiftDown: () => void;
   onToggleAutoBlip: () => void;
+  onToggleQuickshifter: () => void;
 }
 
 function clamp01(value: number): number {
@@ -38,6 +40,7 @@ export function Pedals({
   gear,
   maxGear,
   autoBlip,
+  quickshifter,
   onThrottleChange,
   onClutchChange,
   onBrakeChange,
@@ -45,6 +48,7 @@ export function Pedals({
   onShiftUp,
   onShiftDown,
   onToggleAutoBlip,
+  onToggleQuickshifter,
 }: PedalsProps) {
   const [clutchHold, setClutchHold] = useState(0);
 
@@ -206,14 +210,24 @@ export function Pedals({
             Tahan gas/rem di bar, atau atur posisi kopling di slider
           </p>
         </div>
-        <button
-          type="button"
-          className={`btn btn-sm${autoBlip ? " is-toggled" : ""}`}
-          aria-pressed={autoBlip}
-          onClick={onToggleAutoBlip}
-        >
-          Auto-Blip {autoBlip ? "On" : "Off"}
-        </button>
+        <div className="head-actions">
+          <button
+            type="button"
+            className={`btn btn-sm${quickshifter ? " is-toggled" : ""}`}
+            aria-pressed={quickshifter}
+            onClick={onToggleQuickshifter}
+          >
+            Quickshifter {quickshifter ? "On" : "Off"}
+          </button>
+          <button
+            type="button"
+            className={`btn btn-sm${autoBlip ? " is-toggled" : ""}`}
+            aria-pressed={autoBlip}
+            onClick={onToggleAutoBlip}
+          >
+            Auto-Blip {autoBlip ? "On" : "Off"}
+          </button>
+        </div>
       </header>
 
       <div className="pedal-list">
