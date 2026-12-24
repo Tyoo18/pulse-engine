@@ -26,15 +26,16 @@ export interface EngineSnapshot {
 const BITE_START = 0.25;
 const BITE_END = 0.65;
 const SUBSTEPS = 4;
+const FLYWHEEL_SCALE = 0.42;
 const MAX_CLUTCH_TORQUE = 6800;
-const BASE_PEAK_TORQUE = 5200;
-const BASE_ENGINE_BRAKE = 2600;
+const BASE_PEAK_TORQUE = 5800;
+const BASE_ENGINE_BRAKE = 1800;
+const QUAD_ENGINE_BRAKE = 2100;
 const ROLLING_DRAG = 520;
 const BRAKE_TORQUE = 28000;
 const AERO_DRAG_COEFF = 0.0056;
-const BLIP_DURATION_S = 0.14;
-const BLIP_THROTTLE_TARGET = 0.78;
-const STARTER_CRANK_TIME_S = 0.52;
+const BLIP_THROTTLE_TARGET = 0.92;
+const STARTER_CRANK_TIME_S = 0.62;
 
 function clamp(value: number, min: number, max: number): number {
   if (value < min) return min;
@@ -42,8 +43,8 @@ function clamp(value: number, min: number, max: number): number {
   return value;
 }
 
-function torqueCurveFactor(rpmNorm: number): number {
-  const peak = 0.62;
+function torqueCurveFactor(rpmNorm: number, peakShift = 0): number {
+  const peak = clamp(0.62 + peakShift, 0.45, 0.78);
   const dist = rpmNorm - peak;
   const curve = 1 - 0.58 * dist * dist;
   const topTaper = rpmNorm > 0.92 ? 1 - (rpmNorm - 0.92) * 1.6 : 1;
@@ -61,6 +62,11 @@ export class EnginePhysics {
   preset: EnginePreset;
   limiterType: LimiterType;
   quickshifter = false;
+  idleRpmScale = 1;
+
+  private torqueShift = 0;
+  private idleInstability = 1;
+  private flywheelBuildScale = 1;
 
   state: EngineState = "off";
   rpm = 0;
@@ -82,6 +88,7 @@ export class EnginePhysics {
   private limiterCutTimer = 0;
   private quickshiftCutTimer = 0;
   private blipTimer = 0;
+  private blipDurationS = 0.24;
   private idleNoisePhase = 0;
   private recentThrottlePeak = 0;
   private overrunTimer = 0;
@@ -106,6 +113,10 @@ export class EnginePhysics {
   setPreset(preset: EnginePreset): void {
     this.preset = preset;
     this.limiterType = preset.defaultTuning.limiterType;
+    this.idleRpmScale = preset.defaultTuning.idleRpmScale;
+    this.torqueShift = 0;
+    this.idleInstability = 1;
+    this.flywheelBuildScale = 1;
     this.reset();
   }
 
@@ -115,6 +126,33 @@ export class EnginePhysics {
 
   setQuickshifter(enabled: boolean): void {
     this.quickshifter = enabled;
+  }
+
+  setIdleRpmScale(scale: number): void {
+    this.idleRpmScale = clamp(scale, 0.65, 1.5);
+  }
+
+  setBuildModifiers(mods: {
+    torqueShift?: number;
+    idleInstability?: number;
+    flywheelScale?: number;
+  }): void {
+    this.torqueShift = clamp(mods.torqueShift ?? 0, -0.15, 0.18);
+    this.idleInstability = clamp(mods.idleInstability ?? 1, 0.35, 2.0);
+    this.flywheelBuildScale = clamp(mods.flywheelScale ?? 1, 0.7, 1.4);
+  }
+
+  updatePresetSpecs(preset: EnginePreset): void {
+    this.preset = preset;
+    this.rpm = clamp(this.rpm, 0, preset.maxRpm);
+  }
+
+  getEffectiveIdleRpm(): number {
+    return this.preset.idleRpm * this.idleRpmScale;
+  }
+
+  getEffectiveStallRpm(): number {
+    return Math.min(this.preset.stallRpm, this.getEffectiveIdleRpm() * 0.65);
   }
 
   setThrottle(value: number): void {
@@ -154,7 +192,13 @@ export class EnginePhysics {
 
   triggerBlip(): void {
     if (this.state !== "running") return;
-    this.blipTimer = BLIP_DURATION_S;
+    // Scale blip duration to flywheel weight so heavy twins still bark cleanly
+    this.blipDurationS = clamp(
+      0.16 + this.preset.flywheelInertia * 0.075,
+      0.16,
+      0.28,
+    );
+    this.blipTimer = this.blipDurationS;
   }
 
   shiftUp(): void {
@@ -244,7 +288,10 @@ export class EnginePhysics {
 
   private stepOnce(dt: number): void {
     const p = this.preset;
-    const inertia = p.flywheelInertia;
+    const inertia =
+      p.flywheelInertia * FLYWHEEL_SCALE * this.flywheelBuildScale;
+    const effectiveIdleRpm = this.getEffectiveIdleRpm();
+    const effectiveStallRpm = this.getEffectiveStallRpm();
     const vehicleInertia = p.vehicleMassFactor;
     const gearRatio = p.gearRatios[this.gear] ?? 0;
     const totalRatio = gearRatio > 0 ? gearRatio * p.finalDrive : 0;
@@ -256,11 +303,17 @@ export class EnginePhysics {
       this.blipTimer = Math.max(0, this.blipTimer - dt);
     }
 
-    const blipAmount =
-      this.blipTimer > 0
-        ? Math.sin((this.blipTimer / BLIP_DURATION_S) * Math.PI) *
-          BLIP_THROTTLE_TARGET
-        : 0;
+    let blipAmount = 0;
+    if (this.blipTimer > 0 && this.blipDurationS > 0) {
+      const progress = 1 - this.blipTimer / this.blipDurationS;
+      const env =
+        progress < 0.18
+          ? progress / 0.18
+          : progress < 0.62
+            ? 1
+            : (1 - progress) / 0.38;
+      blipAmount = clamp(env, 0, 1) * BLIP_THROTTLE_TARGET;
+    }
     this.effectiveThrottle = Math.max(this.throttle, blipAmount);
 
     // Track quick throttle closure for overrun / decel pops
@@ -293,7 +346,7 @@ export class EnginePhysics {
       this.starterElapsed += dt;
       const compressionPulse =
         1 - 0.32 * Math.abs(Math.sin(this.starterElapsed * 14));
-      engineTorque = ((p.starterRpm - this.rpm) * 9.5 + 420) * compressionPulse;
+      engineTorque = ((p.starterRpm - this.rpm) * 6.5 + 220) * compressionPulse;
 
       if (this.starterElapsed >= STARTER_CRANK_TIME_S) {
         const drivetrainLoaded =
@@ -306,7 +359,7 @@ export class EnginePhysics {
           this.onStallCallback?.();
         } else {
           this.state = "running";
-          this.rpm = Math.max(this.rpm, p.idleRpm * 1.28);
+          this.rpm = Math.max(this.rpm, effectiveIdleRpm * 1.28);
         }
       }
     } else if (this.state === "running") {
@@ -332,19 +385,25 @@ export class EnginePhysics {
 
       // Idle air control: holds idle smoothly when free, intentionally modest so clutch dump stalls
       const lopeWobble =
-        Math.sin(this.idleNoisePhase) * 28 +
-        Math.sin(this.idleNoisePhase * 2.3) * 14;
-      const idleTarget = p.idleRpm + lopeWobble;
+        (Math.sin(this.idleNoisePhase) * 28 +
+          Math.sin(this.idleNoisePhase * 2.3) * 14) *
+        this.idleInstability;
+      const idleTarget = effectiveIdleRpm + lopeWobble;
       const idleError = idleTarget - this.rpm;
       const idleControl =
-        idleError > 0 && this.rpm < p.idleRpm * 1.3
-          ? clamp((idleError / p.idleRpm) * 1.15, 0, 0.24)
+        idleError > 0 && this.rpm < effectiveIdleRpm * 1.35
+          ? clamp((idleError / effectiveIdleRpm) * 1.85, 0, 0.3)
           : 0;
 
-      const fuelInput = Math.max(this.effectiveThrottle, idleControl);
+      // Progressive throttle mapping spreads neutral RPM cleanly across 0..100%
+      const mappedThrottle =
+        this.effectiveThrottle > 0
+          ? 0.07 + Math.pow(this.effectiveThrottle, 1.35) * 0.93
+          : 0;
+      const fuelInput = Math.max(mappedThrottle, idleControl);
 
       if (!this.ignitionCut) {
-        const curve = torqueCurveFactor(rpmNorm);
+        const curve = torqueCurveFactor(rpmNorm, this.torqueShift);
         const softLimiterDamp =
           this.limiterType === "soft" && this.rpm > p.redlineRpm * 0.96
             ? 0.55
@@ -352,7 +411,11 @@ export class EnginePhysics {
         engineTorque = BASE_PEAK_TORQUE * fuelInput * curve * softLimiterDamp;
       }
 
-      const frictionDrag = 240 + BASE_ENGINE_BRAKE * clamp(rpmNorm, 0, 1.35);
+      const rNormClamped = clamp(rpmNorm, 0, 1.35);
+      const frictionDrag =
+        240 +
+        BASE_ENGINE_BRAKE * rNormClamped +
+        QUAD_ENGINE_BRAKE * rNormClamped * rNormClamped;
       engineTorque -= frictionDrag;
     } else {
       // Off or stalled: internal friction brings crank to rest
@@ -397,7 +460,7 @@ export class EnginePhysics {
     this.rpm = clamp(this.rpm, 0, p.maxRpm);
 
     // Stall check when engine drops below stall threshold while running
-    if (this.state === "running" && this.rpm < p.stallRpm) {
+    if (this.state === "running" && this.rpm < effectiveStallRpm) {
       this.state = "stalled";
       this.ignitionCut = false;
       this.limiterActive = false;
@@ -405,10 +468,18 @@ export class EnginePhysics {
     }
 
     // Compute acoustic load (0 = coast/overrun, 1 = heavy throttle under gear load)
-    const inGearLoad = totalRatio > 0 ? this.clutchEngagement : 0.35;
+    const inGearLoad = totalRatio > 0 ? this.clutchEngagement : 0.32;
+    const lowRpmLug =
+      totalRatio > 0 && rpmNorm < 0.48
+        ? (1 - rpmNorm / 0.48) * 0.24 * this.clutchEngagement
+        : 0;
     const targetLoad =
       this.state === "running" && !this.ignitionCut
-        ? clamp(this.effectiveThrottle * (0.55 + 0.45 * inGearLoad), 0, 1)
+        ? clamp(
+            this.effectiveThrottle * (0.52 + 0.48 * inGearLoad + lowRpmLug),
+            0,
+            1,
+          )
         : 0;
     this.load += (targetLoad - this.load) * Math.min(1, dt * 14);
   }

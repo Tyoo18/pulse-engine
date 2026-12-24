@@ -1,21 +1,25 @@
 import { useEffect, useRef, useState } from "react";
 import { PRESETS } from "./engine/presets";
+import { isHarleyVtwinPreset } from "./engine/vtwinBuild";
 import { useEngineLoop } from "./hooks/useEngineLoop";
 import { PresetBar } from "./components/PresetBar";
 import { Tachometer } from "./components/Tachometer";
 import { FiringWheel } from "./components/FiringWheel";
 import { Pedals } from "./components/Pedals";
 import { TuningPanel } from "./components/TuningPanel";
+import { VtwinBuildPanel } from "./components/VtwinBuildPanel";
 
 export function App() {
   const {
     preset,
     tuning,
+    vtwinBuild,
     ui,
     snapshotRef,
     crankAngleRef,
     analyserRef,
     selectPreset,
+    updateVtwinBuild,
     updateTuning,
     resetTuning,
     toggleIgnition,
@@ -28,6 +32,8 @@ export function App() {
     toggleMute,
     toggleAutoBlip,
     toggleQuickshifter,
+    exportPreset,
+    importPreset,
     resetEngine,
   } = useEngineLoop();
 
@@ -168,12 +174,17 @@ export function App() {
           onSelect={selectPreset}
         />
 
+        {isHarleyVtwinPreset(preset.id) && (
+          <VtwinBuildPanel config={vtwinBuild} onChange={updateVtwinBuild} />
+        )}
+
         <div className="instruments-grid">
           <Tachometer
             preset={preset}
             snapshotRef={snapshotRef}
             state={ui.state}
             gear={ui.gear}
+            idleRpmScale={tuning.idleRpmScale}
           />
           <FiringWheel
             preset={preset}
@@ -184,7 +195,16 @@ export function App() {
 
         <section className="panel scope-panel" aria-label="Gelombang audio">
           <div className="scope-meta">
-            <span className="scope-title">Waveform Output</span>
+            <div className="scope-meta-left">
+              <span className="scope-title">Waveform Output</span>
+              {ui.engineMode !== "pending" && (
+                <span className="engine-mode-tag">
+                  {ui.engineMode === "worklet"
+                    ? "AudioWorklet"
+                    : "Fallback Scheduler"}
+                </span>
+              )}
+            </div>
             <span className="scope-status">
               {ui.state === "stalled"
                 ? "Mesin mati (stall) — tekan S atau Starter Ulang"
@@ -223,6 +243,9 @@ export function App() {
             tuning={tuning}
             onChange={updateTuning}
             onReset={resetTuning}
+            onExportPreset={exportPreset}
+            onImportPreset={importPreset}
+            idleRpm={preset.idleRpm}
           />
         </div>
       </main>

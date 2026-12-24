@@ -7,6 +7,7 @@ interface TachometerProps {
   snapshotRef: { current: EngineSnapshot };
   state: EngineState;
   gear: number;
+  idleRpmScale?: number;
 }
 
 const START_ANGLE = Math.PI * 0.78;
@@ -37,6 +38,7 @@ export function Tachometer({
   snapshotRef,
   state,
   gear,
+  idleRpmScale = 1,
 }: TachometerProps) {
   const wrapRef = useRef<HTMLDivElement>(null);
   const canvasRef = useRef<HTMLCanvasElement>(null);
@@ -230,8 +232,9 @@ export function Tachometer({
         <div>
           <h2 className="panel-title">Tachometer</h2>
           <p className="panel-sub">
-            Idle {preset.idleRpm.toLocaleString("id-ID")} / Redline{" "}
-            {preset.redlineRpm.toLocaleString("id-ID")} rpm
+            Idle{" "}
+            {Math.round(preset.idleRpm * idleRpmScale).toLocaleString("id-ID")}{" "}
+            / Redline {preset.redlineRpm.toLocaleString("id-ID")} rpm
           </p>
         </div>
         <span className={`state-tag state-${state}`}>{STATE_LABEL[state]}</span>

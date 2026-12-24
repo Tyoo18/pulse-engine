@@ -11,6 +11,8 @@ export interface TuningParams {
   exhaustRoughness: number;
   /** Subtle idle unevenness/breathing (0..1). */
   idleLope: number;
+  /** Multiplier for base idle RPM (0.65..1.5) for adjustable langsam speed. */
+  idleRpmScale: number;
   /** Exhaust bank arrival offset in ms (0..12) for unequal-length header rumble. */
   headerDelayMs: number;
   /** Airbox intake noise level (0..1). */
@@ -52,7 +54,11 @@ export interface EnginePreset {
   defaultTuning: TuningParams;
 }
 
-type PresetInput = Omit<EnginePreset, "cylinderAngles">;
+type PresetInput = Omit<EnginePreset, "cylinderAngles" | "defaultTuning"> & {
+  defaultTuning: Omit<TuningParams, "idleRpmScale"> & {
+    idleRpmScale?: number;
+  };
+};
 
 function computeCylinderAngles(intervals: number[]): number[] {
   const angles: number[] = [];
@@ -68,6 +74,10 @@ function definePreset(input: PresetInput): EnginePreset {
   return {
     ...input,
     cylinderAngles: computeCylinderAngles(input.firingIntervals),
+    defaultTuning: {
+      ...input.defaultTuning,
+      idleRpmScale: input.defaultTuning.idleRpmScale ?? 1,
+    },
   };
 }
 
@@ -132,15 +142,15 @@ export const PRESETS: EnginePreset[] = [
     limiterCutMs: 85,
     quickshiftCutMs: 80,
     defaultTuning: {
-      exhaustTone: 0.28,
-      exhaustBass: 0.8,
-      exhaustRoughness: 0.58,
-      idleLope: 0.72,
-      headerDelayMs: 2.4,
-      intakeVolume: 0.32,
+      exhaustTone: 0.34,
+      exhaustBass: 0.86,
+      exhaustRoughness: 0.68,
+      idleLope: 0.82,
+      headerDelayMs: 2.6,
+      intakeVolume: 0.34,
       decelPop: true,
       limiterType: "hard",
-      masterVolume: 0.75,
+      masterVolume: 0.78,
     },
   }),
   definePreset({

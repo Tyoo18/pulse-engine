@@ -1,9 +1,13 @@
+import { useRef, useState, type ChangeEvent } from "react";
 import type { LimiterType, TuningParams } from "../engine/presets";
 
 interface TuningPanelProps {
   tuning: TuningParams;
   onChange: (patch: Partial<TuningParams>) => void;
   onReset: () => void;
+  onExportPreset: () => void;
+  onImportPreset: (rawText: string) => { ok: boolean; message: string };
+  idleRpm: number;
 }
 
 interface SliderSpec {
@@ -14,14 +18,15 @@ interface SliderSpec {
     | "idleLope"
     | "headerDelayMs"
     | "intakeVolume"
-    | "masterVolume";
+    | "masterVolume"
+    | "idleRpmScale";
   label: string;
   min: number;
   max: number;
   step: number;
   lowHint: string;
   highHint: string;
-  format: (value: number) => string;
+  format: (value: number, baseIdleRpm: number) => string;
 }
 
 const SLIDERS: SliderSpec[] = [
@@ -66,6 +71,17 @@ const SLIDERS: SliderSpec[] = [
     format: (v) => `${Math.round(v * 100)}%`,
   },
   {
+    key: "idleRpmScale",
+    label: "Langsam (Idle RPM)",
+    min: 0.65,
+    max: 1.5,
+    step: 0.01,
+    lowHint: "Rendah / pelan",
+    highHint: "Tinggi / dingin",
+    format: (v, baseIdleRpm) =>
+      `${Math.round(baseIdleRpm * v).toLocaleString("id-ID")} rpm`,
+  },
+  {
     key: "headerDelayMs",
     label: "Header Bank Delay",
     min: 0,
@@ -102,7 +118,46 @@ const LIMITER_OPTIONS: Array<{ value: LimiterType; label: string }> = [
   { value: "soft", label: "Soft Cut" },
 ];
 
-export function TuningPanel({ tuning, onChange, onReset }: TuningPanelProps) {
+export function TuningPanel({
+  tuning,
+  onChange,
+  onReset,
+  onExportPreset,
+  onImportPreset,
+  idleRpm,
+}: TuningPanelProps) {
+  const fileInputRef = useRef<HTMLInputElement>(null);
+  const [ioFeedback, setIoFeedback] = useState<{
+    kind: "ok" | "error";
+    text: string;
+  } | null>(null);
+
+  const handleExport = () => {
+    onExportPreset();
+    setIoFeedback({ kind: "ok", text: "File preset JSON diekspor." });
+  };
+
+  const handleImportClick = () => {
+    fileInputRef.current?.click();
+  };
+
+  const handleFileChange = async (event: ChangeEvent<HTMLInputElement>) => {
+    const file = event.target.files?.[0];
+    event.target.value = "";
+    if (!file) return;
+
+    try {
+      const text = await file.text();
+      const result = onImportPreset(text);
+      setIoFeedback({
+        kind: result.ok ? "ok" : "error",
+        text: result.message,
+      });
+    } catch {
+      setIoFeedback({ kind: "error", text: "Gagal membaca file preset." });
+    }
+  };
+
   return (
     <section
       className="panel tuning-panel"
@@ -131,7 +186,9 @@ export function TuningPanel({ tuning, onChange, onReset }: TuningPanelProps) {
                 <label htmlFor={id} className="tuning-label">
                   {spec.label}
                 </label>
-                <span className="tuning-value">{spec.format(value)}</span>
+                <span className="tuning-value">
+                  {spec.format(value, idleRpm)}
+                </span>
               </div>
               <input
                 id={id}
@@ -213,6 +270,39 @@ export function TuningPanel({ tuning, onChange, onReset }: TuningPanelProps) {
           </div>
         </div>
       </div>
+
+      <footer
+        className="preset-io-bar"
+        aria-label="Ekspor dan impor preset JSON"
+      >
+        <div className="preset-io-actions">
+          <button type="button" className="btn btn-sm" onClick={handleExport}>
+            Export JSON
+          </button>
+          <button
+            type="button"
+            className="btn btn-sm"
+            onClick={handleImportClick}
+          >
+            Import JSON
+          </button>
+          <input
+            ref={fileInputRef}
+            type="file"
+            accept=".json,application/json"
+            onChange={handleFileChange}
+            hidden
+          />
+        </div>
+        {ioFeedback && (
+          <p
+            className={`io-status${ioFeedback.kind === "error" ? " is-error" : ""}`}
+            role="status"
+          >
+            {ioFeedback.text}
+          </p>
+        )}
+      </footer>
     </section>
   );
 }

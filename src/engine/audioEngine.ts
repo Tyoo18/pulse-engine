@@ -1,14 +1,21 @@
 import type { EnginePreset, ExhaustBank, TuningParams } from "./presets";
 import type { EnginePhysics, EngineSnapshot, ShiftDirection } from "./physics";
 import { FiringScheduler, type CombustionEvent } from "./scheduler";
+import { createExhaustConvolverBuffer } from "./exhaustIr";
+import { isHarleyVtwinPreset, type ResolvedVtwinProfile } from "./vtwinBuild";
+import combustionProcessorCode from "./worklet/combustionProcessor.js?raw";
+
+export type AudioEngineMode = "pending" | "worklet" | "fallback";
 
 const MAX_HEADER_DELAY_SEC = 0.025;
 const NOISE_BUFFER_SEC = 2.0;
 const WAVE_SHAPER_SAMPLES = 1024;
-const IDLE_LOPE_RPM_BAND = 450;
 const COMB_MAX_DELAY_SEC = 0.03;
 const COMB_MIN_DELAY_SEC = 0.004;
 const COMB_MAX_EFFECTIVE_SEC = 0.014;
+const WORKLET_PROCESSOR_NAME = "pulse-combustion-processor";
+const IR_REBUILD_MIN_DELTA = 0.08;
+const IR_REBUILD_DEBOUNCE_MS = 120;
 
 function clamp(value: number, min: number, max: number): number {
   if (value < min) return min;
@@ -107,6 +114,30 @@ export class PulseAudioEngine {
   private lastUpdateCtxTime = 0;
   private disposed = false;
 
+  private engineMode: AudioEngineMode = "pending";
+  private useWorklet = false;
+  private workletNode: AudioWorkletNode | null = null;
+  private bankSplitter: ChannelSplitterNode | null = null;
+  private workletInitPromise: Promise<void> | null = null;
+  private workletAngle = 0;
+  private workletRpm = 0;
+  private workletTelemetryTime = 0;
+  private lastPostedIdleRpm = -1;
+  private onModeChange: ((mode: AudioEngineMode) => void) | null = null;
+
+  private exhaustConvolver: ConvolverNode | null = null;
+  private lastIrTone = -1;
+  private irRebuildTimer: number | null = null;
+
+  private vtwinProfile: ResolvedVtwinProfile | null = null;
+  private leftPan: StereoPannerNode | null = null;
+  private rightPan: StereoPannerNode | null = null;
+  private exhaustBarkPeak: BiquadFilterNode | null = null;
+  private exhaustIrWetGain: GainNode | null = null;
+  private droneOsc: OscillatorNode | null = null;
+  private droneFilter: BiquadFilterNode | null = null;
+  private droneGain: GainNode | null = null;
+
   constructor(physics: EnginePhysics, initialTuning: TuningParams) {
     this.physics = physics;
     this.tuning = { ...initialTuning };
@@ -120,8 +151,32 @@ export class PulseAudioEngine {
     return this.analyser;
   }
 
+  getEngineMode(): AudioEngineMode {
+    return this.engineMode;
+  }
+
+  setOnModeChange(cb: ((mode: AudioEngineMode) => void) | null): void {
+    this.onModeChange = cb;
+  }
+
   getCrankAngle(): number {
+    if (this.useWorklet && this.ctx) {
+      if (this.physics.rpm < 30) return this.workletAngle;
+      const elapsed = Math.max(
+        0,
+        this.ctx.currentTime - this.workletTelemetryTime,
+      );
+      return (this.workletAngle + elapsed * this.workletRpm * 6) % 720;
+    }
     return this.scheduler ? this.scheduler.getCrankAngle() : 0;
+  }
+
+  resetCycle(): void {
+    this.workletAngle = 0;
+    this.workletRpm = 0;
+    this.wasQuickshifting = false;
+    this.workletNode?.port.postMessage({ type: "reset" });
+    this.scheduler?.setPreset(this.physics.preset);
   }
 
   async ensureStarted(): Promise<boolean> {
@@ -129,18 +184,34 @@ export class PulseAudioEngine {
     if (!this.ctx) {
       this.initGraph();
     }
-    if (!this.ctx) return false;
+    const ctx = this.ctx;
+    if (!ctx || this.disposed) return false;
 
-    if (this.ctx.state === "suspended") {
-      await this.ctx.resume();
+    if (ctx.state === "suspended") {
+      await ctx.resume();
     }
-    this.scheduler?.start();
-    this.lastUpdateCtxTime = this.ctx.currentTime;
-    return this.ctx.state === "running";
+    if (this.disposed) return false;
+
+    await this.initWorklet();
+    if (this.disposed) return false;
+
+    if (!this.useWorklet) {
+      this.scheduler?.start();
+    }
+
+    this.lastUpdateCtxTime = ctx.currentTime;
+    return ctx.state === "running";
   }
 
   setPreset(preset: EnginePreset): void {
     this.scheduler?.setPreset(preset);
+    this.postPresetToWorklet(preset);
+    if (!isHarleyVtwinPreset(preset.id)) {
+      this.vtwinProfile = null;
+    }
+    this.postBuildToWorklet();
+    this.workletAngle = 0;
+    this.workletRpm = 0;
     this.physics.setLimiterType(this.tuning.limiterType);
     // Subtle deterministic per-cylinder offset so hits do not sound identical
     this.cylinderTrim = Array.from(
@@ -151,6 +222,12 @@ export class PulseAudioEngine {
       { length: preset.cylinders },
       (_, i) => 0.982 + ((i * 19) % 7) * 0.006,
     );
+    this.applyTuningNodes();
+  }
+
+  setVtwinProfile(profile: ResolvedVtwinProfile | null): void {
+    this.vtwinProfile = profile;
+    this.postBuildToWorklet();
     this.applyTuningNodes();
   }
 
@@ -232,56 +309,144 @@ export class PulseAudioEngine {
 
     const rpmNorm = clamp(snapshot.rpmNorm, 0, 1.15);
     const tone = this.tuning.exhaustTone;
+    const bus = this.getExhaustBusTuning();
     const isRunning = snapshot.state === "running";
     const isStarting = snapshot.state === "starting";
 
+    if (this.useWorklet && this.workletNode) {
+      const params = this.workletNode.parameters;
+      const activeCode = isRunning ? 2 : isStarting ? 1 : 0;
+      params.get("rpm")?.setValueAtTime(snapshot.rpm, now);
+      params.get("throttle")?.setValueAtTime(snapshot.effectiveThrottle, now);
+      params.get("load")?.setValueAtTime(snapshot.load, now);
+      params.get("tone")?.setTargetAtTime(tone, now, 0.02);
+      params
+        .get("roughness")
+        ?.setTargetAtTime(this.tuning.exhaustRoughness, now, 0.02);
+      params.get("idleLope")?.setTargetAtTime(this.tuning.idleLope, now, 0.02);
+      params.get("active")?.setValueAtTime(activeCode, now);
+      params.get("cut")?.setValueAtTime(snapshot.ignitionCut ? 1 : 0, now);
+    }
+
     // Dynamic exhaust filtering follows load and RPM so high-throttle sounds open and bright
     if (this.exhaustLowpass && this.exhaustBodyPeak && this.exhaustPostFilter) {
-      const lpBase = 290 + tone * 680;
+      const lpBase = 420 + bus.tone * 780;
       const lpFreq = clamp(
-        lpBase + rpmNorm * 1650 + snapshot.load * 950,
-        220,
-        4800,
+        lpBase +
+          rpmNorm * 2100 +
+          snapshot.load * 1400 +
+          snapshot.effectiveThrottle * 900,
+        360,
+        6200,
       );
-      this.exhaustLowpass.frequency.setTargetAtTime(lpFreq, now, 0.03);
+      this.exhaustLowpass.frequency.setTargetAtTime(lpFreq, now, 0.025);
 
-      const bodyFreq = clamp(105 + tone * 140 + rpmNorm * 170, 90, 620);
+      const bodyFreq = clamp(82 + bus.tone * 115 + rpmNorm * 145, 76, 560);
       this.exhaustBodyPeak.frequency.setTargetAtTime(bodyFreq, now, 0.04);
       this.exhaustBodyPeak.gain.setTargetAtTime(
-        3.2 + (1 - tone) * 4.0,
+        4.5 + (1 - bus.tone) * 4.5,
         now,
         0.04,
       );
 
-      const postFreq = clamp(1900 + tone * 1800 + rpmNorm * 1400, 1600, 5600);
-      this.exhaustPostFilter.frequency.setTargetAtTime(postFreq, now, 0.035);
+      const postFreq = clamp(
+        2600 +
+          bus.tone * 2200 +
+          rpmNorm * 1600 +
+          snapshot.effectiveThrottle * 900,
+        2200,
+        7200,
+      );
+      this.exhaustPostFilter.frequency.setTargetAtTime(postFreq, now, 0.03);
+    }
+
+    if (this.exhaustBarkPeak) {
+      const eb = this.vtwinProfile?.exhaustBus;
+      if (eb) {
+        this.exhaustBarkPeak.frequency.setTargetAtTime(
+          eb.barkFreqHz,
+          now,
+          0.035,
+        );
+        const barkDb =
+          (eb.barkBoost - 0.8) *
+          11 *
+          (0.55 + 0.45 * Math.max(snapshot.effectiveThrottle, snapshot.load));
+        this.exhaustBarkPeak.gain.setTargetAtTime(
+          clamp(barkDb, -2, 7.5),
+          now,
+          0.03,
+        );
+      } else {
+        this.exhaustBarkPeak.gain.setTargetAtTime(0, now, 0.04);
+      }
     }
 
     if (this.exhaustBassShelf) {
-      const bassDb = -5 + clamp(this.tuning.exhaustBass, 0, 1) * 14;
+      const bassDb = -5 + bus.bass * 14;
       this.exhaustBassShelf.gain.setTargetAtTime(bassDb, now, 0.035);
     }
 
     if (this.combDelay && this.combFeedback && this.combWetGain) {
+      const basePipeSec = this.vtwinProfile
+        ? this.vtwinProfile.exhaustBus.pipeLengthMs / 1000
+        : 0.0125 - bus.tone * 0.0072;
       const delayTarget = clamp(
-        0.0125 - tone * 0.0072 - rpmNorm * 0.0014,
+        basePipeSec - rpmNorm * 0.0014,
         COMB_MIN_DELAY_SEC,
         COMB_MAX_EFFECTIVE_SEC,
       );
       this.combDelay.delayTime.setTargetAtTime(delayTarget, now, 0.06);
-      const fbTarget =
-        0.22 + (1 - tone) * 0.14 + this.tuning.exhaustRoughness * 0.08;
+      const fbTarget = 0.22 + (1 - bus.tone) * 0.14 + bus.roughness * 0.08;
       this.combFeedback.gain.setTargetAtTime(
         clamp(fbTarget, 0.15, 0.46),
         now,
         0.05,
       );
-      const wetTarget = 0.14 + (1 - tone) * 0.08 + snapshot.load * 0.06;
+      const wetBase = this.vtwinProfile
+        ? this.vtwinProfile.exhaustBus.combWet
+        : 0.14 + (1 - bus.tone) * 0.08;
+      const wetTarget = wetBase + snapshot.load * 0.06;
       this.combWetGain.gain.setTargetAtTime(
-        clamp(wetTarget, 0.08, 0.28),
+        clamp(wetTarget, 0.08, 0.42),
         now,
         0.05,
       );
+    }
+
+    if (this.exhaustIrWetGain) {
+      const irWet = this.vtwinProfile
+        ? this.vtwinProfile.exhaustBus.irWet
+        : 0.22;
+      this.exhaustIrWetGain.gain.setTargetAtTime(irWet, now, 0.05);
+    }
+
+    if (this.leftPan && this.rightPan) {
+      const spread = this.vtwinProfile
+        ? 0.46 * (1 - this.vtwinProfile.exhaustBus.collectorBlend)
+        : 0.14;
+      this.leftPan.pan.setTargetAtTime(-spread, now, 0.05);
+      this.rightPan.pan.setTargetAtTime(spread, now, 0.05);
+    }
+
+    if (this.droneOsc && this.droneFilter && this.droneGain) {
+      const droneFactor = this.vtwinProfile?.exhaustBus.droneLevel ?? 0;
+      const droneFreq = clamp((snapshot.rpm / 60) * 1.95, 36, 220);
+      this.droneOsc.frequency.setTargetAtTime(droneFreq, now, 0.04);
+      this.droneFilter.frequency.setTargetAtTime(
+        clamp(droneFreq * 1.8, 95, 360),
+        now,
+        0.04,
+      );
+
+      const droneStart = this.physics.getEffectiveIdleRpm() * 1.2;
+      const droneBand = Math.max(900, this.physics.preset.redlineRpm * 0.25);
+      const rpmLift = clamp((snapshot.rpm - droneStart) / droneBand, 0, 1);
+      const droneTarget =
+        isRunning && !snapshot.ignitionCut && droneFactor > 0.01
+          ? droneFactor * rpmLift * (0.045 + snapshot.load * 0.075)
+          : 0;
+      this.droneGain.gain.setTargetAtTime(droneTarget, now, 0.05);
     }
 
     // Airbox intake roar scales mainly with throttle opening and RPM
@@ -379,11 +544,41 @@ export class PulseAudioEngine {
     this.scheduler?.stop();
     this.scheduler = null;
 
+    if (this.irRebuildTimer !== null) {
+      window.clearTimeout(this.irRebuildTimer);
+      this.irRebuildTimer = null;
+    }
+
+    if (this.workletNode) {
+      this.workletNode.port.onmessage = null;
+      this.workletNode.disconnect();
+      this.workletNode = null;
+    }
+
+    this.bankSplitter?.disconnect();
+    this.bankSplitter = null;
+    this.leftPan?.disconnect();
+    this.leftPan = null;
+    this.rightPan?.disconnect();
+    this.rightPan = null;
+    this.exhaustBarkPeak = null;
+    this.exhaustIrWetGain = null;
+    this.droneFilter = null;
+    this.droneGain = null;
+    this.vtwinProfile = null;
+
+    this.exhaustConvolver?.disconnect();
+    this.exhaustConvolver = null;
+    this.onModeChange = null;
+    this.workletInitPromise = null;
+    this.useWorklet = false;
+
     try {
       this.intakeSource?.stop();
       this.mechanicalSource?.stop();
       this.starterOsc?.stop();
       this.whineOsc?.stop();
+      this.droneOsc?.stop();
     } catch {
       // Ignore already-stopped nodes during teardown
     }
@@ -464,6 +659,12 @@ export class PulseAudioEngine {
     exhaustBodyPeak.frequency.value = 160;
     exhaustBodyPeak.gain.value = 4.5;
 
+    const exhaustBarkPeak = ctx.createBiquadFilter();
+    exhaustBarkPeak.type = "peaking";
+    exhaustBarkPeak.Q.value = 1.4;
+    exhaustBarkPeak.frequency.value = 1000;
+    exhaustBarkPeak.gain.value = 0;
+
     const exhaustShaper = ctx.createWaveShaper();
     exhaustShaper.curve = buildExhaustShaperCurve(this.tuning.exhaustRoughness);
     exhaustShaper.oversample = "2x";
@@ -474,7 +675,7 @@ export class PulseAudioEngine {
     exhaustPostFilter.frequency.value = 3400;
 
     const exhaustGain = ctx.createGain();
-    exhaustGain.gain.value = 0.88;
+    exhaustGain.gain.value = 0.78;
 
     const exhaustBassShelf = ctx.createBiquadFilter();
     exhaustBassShelf.type = "lowshelf";
@@ -484,10 +685,13 @@ export class PulseAudioEngine {
 
     exhaustLowpass.connect(exhaustBassShelf);
     exhaustBassShelf.connect(exhaustBodyPeak);
-    exhaustBodyPeak.connect(exhaustShaper);
+    exhaustBodyPeak.connect(exhaustBarkPeak);
+    exhaustBarkPeak.connect(exhaustShaper);
     exhaustShaper.connect(exhaustPostFilter);
     exhaustPostFilter.connect(exhaustGain);
     exhaustGain.connect(masterLimiter);
+
+    this.exhaustBarkPeak = exhaustBarkPeak;
 
     // Subtle damped comb resonator for tubular exhaust pipe character
     const combDelay = ctx.createDelay(COMB_MAX_DELAY_SEC);
@@ -507,6 +711,24 @@ export class PulseAudioEngine {
     combDampFilter.connect(combWetGain);
     combWetGain.connect(exhaustGain);
 
+    // Procedural stereo IR for exhaust tube and early asphalt reflections
+    const exhaustConvolver = ctx.createConvolver();
+    exhaustConvolver.normalize = false;
+    exhaustConvolver.buffer = createExhaustConvolverBuffer(
+      ctx,
+      this.tuning.exhaustTone,
+    );
+    const exhaustIrWetGain = ctx.createGain();
+    exhaustIrWetGain.gain.value = 0.22;
+
+    exhaustPostFilter.connect(exhaustConvolver);
+    exhaustConvolver.connect(exhaustIrWetGain);
+    exhaustIrWetGain.connect(exhaustGain);
+
+    this.exhaustConvolver = exhaustConvolver;
+    this.exhaustIrWetGain = exhaustIrWetGain;
+    this.lastIrTone = this.tuning.exhaustTone;
+
     this.exhaustLowpass = exhaustLowpass;
     this.exhaustBassShelf = exhaustBassShelf;
     this.exhaustBodyPeak = exhaustBodyPeak;
@@ -524,9 +746,20 @@ export class PulseAudioEngine {
     const rightDelay = ctx.createDelay(MAX_HEADER_DELAY_SEC);
     const centerDelay = ctx.createDelay(MAX_HEADER_DELAY_SEC);
 
-    leftBankGain.connect(exhaustLowpass);
-    rightBankGain.connect(rightDelay).connect(exhaustLowpass);
+    const leftPan = ctx.createStereoPanner();
+    const rightPan = ctx.createStereoPanner();
+    const initialSpread = this.vtwinProfile
+      ? 0.46 * (1 - this.vtwinProfile.exhaustBus.collectorBlend)
+      : 0.14;
+    leftPan.pan.value = -initialSpread;
+    rightPan.pan.value = initialSpread;
+
+    leftBankGain.connect(leftPan).connect(exhaustLowpass);
+    rightBankGain.connect(rightDelay).connect(rightPan).connect(exhaustLowpass);
     centerBankGain.connect(centerDelay).connect(exhaustLowpass);
+
+    this.leftPan = leftPan;
+    this.rightPan = rightPan;
 
     this.bankGains = {
       left: leftBankGain,
@@ -613,24 +846,44 @@ export class PulseAudioEngine {
     this.whineFilter = whineFilter;
     this.whineGain = whineGain;
 
-    this.scheduler = new FiringScheduler(ctx, this.physics, (event) =>
-      this.triggerCombustion(event),
-    );
+    // Low-end cruising drone (prominent on 2-into-1 collectors like S&S)
+    const droneOsc = ctx.createOscillator();
+    droneOsc.type = "sawtooth";
+    droneOsc.frequency.value = 72;
+    const droneFilter = ctx.createBiquadFilter();
+    droneFilter.type = "lowpass";
+    droneFilter.Q.value = 2.6;
+    droneFilter.frequency.value = 150;
+    const droneGain = ctx.createGain();
+    droneGain.gain.value = 0;
+    droneOsc.connect(droneFilter).connect(droneGain).connect(masterLimiter);
+    droneOsc.start();
+
+    this.droneOsc = droneOsc;
+    this.droneFilter = droneFilter;
+    this.droneGain = droneGain;
+
     this.setPreset(this.physics.preset);
   }
 
   private applyTuningNodes(): void {
     if (!this.ctx) return;
     const now = this.ctx.currentTime;
+    const bus = this.getExhaustBusTuning();
 
     if (this.exhaustShaper) {
-      this.exhaustShaper.curve = buildExhaustShaperCurve(
-        this.tuning.exhaustRoughness,
-      );
+      this.exhaustShaper.curve = buildExhaustShaperCurve(bus.roughness);
     }
     if (this.exhaustBassShelf) {
-      const bassDb = -5 + clamp(this.tuning.exhaustBass, 0, 1) * 14;
+      const bassDb = -5 + bus.bass * 14;
       this.exhaustBassShelf.gain.setTargetAtTime(bassDb, now, 0.03);
+    }
+    if (this.leftPan && this.rightPan) {
+      const spread = this.vtwinProfile
+        ? 0.46 * (1 - this.vtwinProfile.exhaustBus.collectorBlend)
+        : 0.14;
+      this.leftPan.pan.setTargetAtTime(-spread, now, 0.04);
+      this.rightPan.pan.setTargetAtTime(spread, now, 0.04);
     }
     if (this.rightDelay && this.centerDelay) {
       const delaySec = clamp(
@@ -645,6 +898,11 @@ export class PulseAudioEngine {
       const target = this.muted ? 0 : this.tuning.masterVolume * 0.85;
       this.masterGain.gain.setTargetAtTime(target, now, 0.025);
     }
+
+    this.scheduleIrRebuild(bus.tone);
+    this.postIdleRpmToWorklet(
+      this.physics.preset.idleRpm * this.tuning.idleRpmScale,
+    );
   }
 
   private triggerCombustion(event: CombustionEvent): void {
@@ -655,14 +913,17 @@ export class PulseAudioEngine {
     const preset = this.physics.preset;
     const t = event.time;
     const rpmNorm = clamp(event.rpm / preset.redlineRpm, 0.05, 1.2);
-    const tone = this.tuning.exhaustTone;
+    const bus = this.getExhaustBusTuning();
+    const tone = bus.tone;
 
     const cylGainTrim = this.cylinderTrim[event.cylinderIndex] ?? 1;
     const cylPitchTrim = this.cylinderPitchTrim[event.cylinderIndex] ?? 1;
 
-    // Fade idle lope out smoothly once RPM rises above idle band
+    const effectiveIdleRpm = preset.idleRpm * this.tuning.idleRpmScale;
     const nearIdle = clamp(
-      1 - Math.abs(event.rpm - preset.idleRpm) / IDLE_LOPE_RPM_BAND,
+      1 -
+        Math.max(0, event.rpm - effectiveIdleRpm) /
+          Math.max(1150, preset.redlineRpm * 0.28),
       0,
       1,
     );
@@ -686,7 +947,17 @@ export class PulseAudioEngine {
     );
 
     // Keep stroke decay tighter at high RPM so pulses stay articulate
-    const strokeDuration = clamp(0.115 - rpmNorm * 0.082, 0.02, 0.13);
+    const avgIntervalSec =
+      720 / preset.cylinders / Math.max(event.rpm * 6, 600);
+    const spacingRatio =
+      preset.cylinders <= 2
+        ? 0.68 + event.load * 0.24
+        : 0.95 + event.load * 0.35;
+    const strokeDuration = clamp(
+      Math.min(0.092 - rpmNorm * 0.056, avgIntervalSec * spacingRatio),
+      0.019,
+      0.088,
+    );
 
     // Low-end exhaust pressure pulse
     const bodyOsc = ctx.createOscillator();
@@ -731,7 +1002,7 @@ export class PulseAudioEngine {
     const barkEnv = ctx.createGain();
     barkEnv.gain.setValueAtTime(0.0001, t);
     barkEnv.gain.linearRampToValueAtTime(
-      hitGain * (0.45 + this.tuning.exhaustRoughness * 0.5),
+      hitGain * (0.45 + bus.roughness * 0.5),
       t + 0.0022,
     );
     barkEnv.gain.exponentialRampToValueAtTime(0.0001, t + barkDur);
@@ -743,7 +1014,7 @@ export class PulseAudioEngine {
     // Subtle valvetrain / timing chain tick only at low RPM to avoid high-RPM node pressure
     if (
       !event.isCranking &&
-      event.rpm < preset.idleRpm * 2.1 &&
+      event.rpm < effectiveIdleRpm * 2.1 &&
       event.load < 0.45 &&
       this.masterLimiter
     ) {
@@ -757,7 +1028,7 @@ export class PulseAudioEngine {
       tickFilter.Q.value = 4.2;
 
       const idleFade = clamp(
-        1 - (event.rpm - preset.idleRpm) / (preset.idleRpm * 1.1),
+        1 - (event.rpm - effectiveIdleRpm) / (effectiveIdleRpm * 1.1),
         0.15,
         1,
       );
@@ -811,5 +1082,152 @@ export class PulseAudioEngine {
     thump.connect(thumpGain).connect(this.exhaustLowpass);
     thump.start(time);
     thump.stop(time + dur + 0.01);
+  }
+
+  private initWorklet(): Promise<void> {
+    if (this.workletInitPromise) return this.workletInitPromise;
+
+    this.workletInitPromise = (async () => {
+      const ctx = this.ctx;
+      if (!ctx || this.disposed || !this.bankGains || !ctx.audioWorklet) {
+        this.activateFallback();
+        return;
+      }
+
+      const blob = new Blob([combustionProcessorCode], {
+        type: "application/javascript",
+      });
+      const moduleUrl = URL.createObjectURL(blob);
+
+      try {
+        await ctx.audioWorklet.addModule(moduleUrl);
+      } catch {
+        this.activateFallback();
+        return;
+      } finally {
+        URL.revokeObjectURL(moduleUrl);
+      }
+
+      if (this.disposed || !this.ctx || !this.bankGains) return;
+
+      try {
+        const node = new AudioWorkletNode(ctx, WORKLET_PROCESSOR_NAME, {
+          numberOfInputs: 0,
+          numberOfOutputs: 1,
+          outputChannelCount: [3],
+        });
+
+        node.port.onmessage = (event: MessageEvent<unknown>) => {
+          const msg = event.data;
+          if (!msg || typeof msg !== "object") return;
+          const record = msg as Record<string, unknown>;
+          if (record.type === "telemetry") {
+            if (typeof record.angle === "number")
+              this.workletAngle = record.angle;
+            if (typeof record.rpm === "number") this.workletRpm = record.rpm;
+            if (typeof record.time === "number")
+              this.workletTelemetryTime = record.time;
+          }
+        };
+
+        const splitter = ctx.createChannelSplitter(3);
+        node.connect(splitter);
+        splitter.connect(this.bankGains.left, 0);
+        splitter.connect(this.bankGains.right, 1);
+        splitter.connect(this.bankGains.center, 2);
+
+        this.workletNode = node;
+        this.bankSplitter = splitter;
+        this.useWorklet = true;
+        this.engineMode = "worklet";
+        this.postPresetToWorklet(this.physics.preset);
+        this.postBuildToWorklet();
+        this.onModeChange?.("worklet");
+      } catch {
+        this.activateFallback();
+      }
+    })();
+
+    return this.workletInitPromise;
+  }
+
+  private activateFallback(): void {
+    if (this.disposed || !this.ctx) return;
+    this.useWorklet = false;
+    this.engineMode = "fallback";
+    if (!this.scheduler) {
+      this.scheduler = new FiringScheduler(this.ctx, this.physics, (event) =>
+        this.triggerCombustion(event),
+      );
+      this.scheduler.setPreset(this.physics.preset);
+    }
+    this.scheduler.start();
+    this.onModeChange?.("fallback");
+  }
+
+  private postPresetToWorklet(preset: EnginePreset): void {
+    if (!this.workletNode) return;
+    this.lastPostedIdleRpm = -1;
+    this.workletNode.port.postMessage({
+      type: "preset",
+      cylinders: preset.cylinders,
+      firingIntervals: preset.firingIntervals,
+      cylinderAngles: preset.cylinderAngles,
+      cylinderBanks: preset.cylinderBanks,
+      idleRpm: preset.idleRpm,
+      redlineRpm: preset.redlineRpm,
+    });
+    this.postIdleRpmToWorklet(preset.idleRpm * this.tuning.idleRpmScale);
+  }
+
+  private postIdleRpmToWorklet(idleRpm: number): void {
+    if (!this.workletNode) return;
+    const rounded = Math.round(idleRpm);
+    if (rounded === this.lastPostedIdleRpm) return;
+    this.lastPostedIdleRpm = rounded;
+    this.workletNode.port.postMessage({ type: "idle", idleRpm: rounded });
+  }
+
+  private getExhaustBusTuning(): {
+    tone: number;
+    bass: number;
+    roughness: number;
+  } {
+    const eb = this.vtwinProfile?.exhaustBus;
+    return {
+      tone: clamp(this.tuning.exhaustTone + (eb?.toneShift ?? 0), 0, 1),
+      bass: clamp(this.tuning.exhaustBass + (eb?.bassShift ?? 0), 0, 1),
+      roughness: clamp(
+        this.tuning.exhaustRoughness + (eb?.roughnessShift ?? 0),
+        0,
+        1,
+      ),
+    };
+  }
+
+  private postBuildToWorklet(): void {
+    if (!this.workletNode) return;
+    this.workletNode.port.postMessage({
+      type: "build",
+      build: this.vtwinProfile ? this.vtwinProfile.worklet : null,
+    });
+  }
+
+  private scheduleIrRebuild(tone: number): void {
+    if (!this.ctx || !this.exhaustConvolver) return;
+    if (Math.abs(tone - this.lastIrTone) < IR_REBUILD_MIN_DELTA) return;
+
+    if (this.irRebuildTimer !== null) {
+      window.clearTimeout(this.irRebuildTimer);
+    }
+    this.irRebuildTimer = window.setTimeout(() => {
+      this.irRebuildTimer = null;
+      if (this.disposed || !this.ctx || !this.exhaustConvolver) return;
+      this.exhaustConvolver.buffer = createExhaustConvolverBuffer(
+        this.ctx,
+        this.tuning.exhaustTone,
+      );
+      this.lastIrTone = this.tuning.exhaustTone;
+    }, IR_REBUILD_DEBOUNCE_MS);
   }
 }
